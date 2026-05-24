@@ -24,11 +24,13 @@ class DataMatcher:
         repos: AllRepositories,
         food_fuzzy_match_threshold: int = 85,
         unit_fuzzy_match_threshold: int = 70,
+        enable_token_subset: bool = False,
     ) -> None:
         self.repos = repos
 
         self._food_fuzzy_match_threshold = food_fuzzy_match_threshold
         self._unit_fuzzy_match_threshold = unit_fuzzy_match_threshold
+        self._enable_token_subset = enable_token_subset
 
         self._foods_by_id: dict[UUID4, IngredientFood] | None = None
         self._units_by_id: dict[UUID4, IngredientUnit] | None = None
@@ -98,20 +100,53 @@ class DataMatcher:
 
     @classmethod
     def find_match[T: BaseModel](
-        cls, match_value: str, *, store_map: dict[str, T], fuzzy_match_threshold: int = 0
+        cls,
+        match_value: str,
+        *,
+        store_map: dict[str, T],
+        fuzzy_match_threshold: int = 0,
+        enable_token_subset: bool = False,
     ) -> T | None:
         # check for literal matches
         if match_value in store_map:
             return store_map[match_value]
 
-        # fuzzy match against food store
+        if not enable_token_subset:
+            # Original fuzzy-only path — preserved verbatim for brute/NLP parsers,
+            # which produce food strings already trimmed to their canonical form.
+            fuzz_result = process.extractOne(
+                match_value, store_map.keys(), scorer=fuzz.ratio, score_cutoff=fuzzy_match_threshold
+            )
+            if fuzz_result is None:
+                return None
+            return store_map[fuzz_result[0]]
+
+        # Token-subset + fuzzy with specificity ranking. Opted into by the OpenAI
+        # parser, whose extractions often retain descriptors ("fresh basil",
+        # "boneless chicken breast") that the literal/fuzzy paths can't resolve.
+        # Candidates are ranked by (db_token_count, key_length) so "green onions"
+        # prefers the fuzzy hit on alias "green onion" (2 tokens) over a subset
+        # hit on plural "onions" → onion (1 token).
+        candidates: list[tuple[int, int, T]] = []
+
+        match_tokens = set(match_value.split())
+        if match_tokens:
+            for db_key, db_value in store_map.items():
+                db_tokens = set(db_key.split())
+                if db_tokens and db_tokens.issubset(match_tokens):
+                    candidates.append((len(db_tokens), len(db_key), db_value))
+
         fuzz_result = process.extractOne(
             match_value, store_map.keys(), scorer=fuzz.ratio, score_cutoff=fuzzy_match_threshold
         )
-        if fuzz_result is None:
-            return None
+        if fuzz_result is not None:
+            fuzz_key = fuzz_result[0]
+            candidates.append((len(fuzz_key.split()), len(fuzz_key), store_map[fuzz_key]))
 
-        return store_map[fuzz_result[0]]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        return candidates[0][2]
 
     def find_food_match(self, food: IngredientFood | CreateIngredientFood | str) -> IngredientFood | None:
         if isinstance(food, IngredientFood):
@@ -123,6 +158,7 @@ class DataMatcher:
             match_value,
             store_map=self.foods_by_alias,
             fuzzy_match_threshold=self._food_fuzzy_match_threshold,
+            enable_token_subset=self._enable_token_subset,
         )
 
     def find_unit_match(self, unit: IngredientUnit | CreateIngredientUnit | str) -> IngredientUnit | None:
@@ -135,6 +171,7 @@ class DataMatcher:
             match_value,
             store_map=self.units_by_alias,
             fuzzy_match_threshold=self._unit_fuzzy_match_threshold,
+            enable_token_subset=self._enable_token_subset,
         )
 
 
@@ -146,7 +183,12 @@ class ABCIngredientParser(ABC):
     def __init__(self, group_id: UUID4, session: Session, translator: Translator) -> None:
         self.group_id = group_id
         self.session = session
-        self.data_matcher = DataMatcher(self.repos, self.food_fuzzy_match_threshold, self.unit_fuzzy_match_threshold)
+        self.data_matcher = DataMatcher(
+            self.repos,
+            self.food_fuzzy_match_threshold,
+            self.unit_fuzzy_match_threshold,
+            enable_token_subset=self.enable_token_subset,
+        )
 
         self.translator = translator
         self.t = self.translator.t
@@ -166,6 +208,17 @@ class ABCIngredientParser(ABC):
         """Minimum threshold to fuzzy match against a database unit search"""
 
         return 70
+
+    @property
+    def enable_token_subset(self) -> bool:
+        """Whether the matcher should accept hits where every DB token appears in the input.
+
+        Off by default to preserve brute/NLP semantics (they already strip descriptors
+        before lookup). Subclasses whose upstream produces decorated food strings — most
+        notably the LLM-backed parser — may opt in.
+        """
+
+        return False
 
     @abstractmethod
     async def parse_one(self, ingredient_string: str) -> ParsedIngredient: ...
