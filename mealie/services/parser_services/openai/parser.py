@@ -17,6 +17,13 @@ from ..parser_utils import extract_quantity_from_string
 
 
 class OpenAIParser(ABCIngredientParser):
+    @property
+    def enable_token_subset(self) -> bool:
+        # LLM extractions frequently keep descriptors ("fresh basil",
+        # "boneless skinless chicken breast") that fuzz.ratio can't resolve
+        # back to the canonical DB food. Subset matching closes that gap.
+        return True
+
     def _calculate_qty_conf(self, original_text: str, parsed_qty: float | None) -> float:
         """Compares the extracted quantity to a brute-force parsed quantity."""
 
